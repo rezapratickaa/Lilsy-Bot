@@ -38,7 +38,7 @@ async function downloadTikTok(url) {
   });
 
   const { size } = fs.statSync(tmpFile);
-  return { videoUrl, filePath: tmpFile, size };
+  return { videoUrl, filePath: tmpFile, size, meta: data };
 }
 
 // --- TikTok Downloader (Telegram) ---
@@ -142,4 +142,4 @@ async function handleVideo(ctx) {
   }
 }
 
-module.exports = { downloadTikTok, cleanup, handleTikTok, handlePhotoToSticker, handleVideo };
+module.exports = { downloadTikTok, cleanup, tmpPath, handleTikTok, handlePhotoToSticker, handleVideo };

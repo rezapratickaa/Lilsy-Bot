@@ -10,21 +10,36 @@ const path = require('path');
 const DB_PATH = path.join(__dirname, 'bot.db');
 
 let db; // sql.js Database instance
+let SQL; // sql.js module
+let lastMtime = 0;
+
+// Reload jika proses lain (misal index.js vs discord.js) menulis ke bot.db
+function syncFromDisk() {
+  if (!SQL || !fs.existsSync(DB_PATH)) return;
+  const mtime = fs.statSync(DB_PATH).mtimeMs;
+  if (mtime > lastMtime) {
+    db = new SQL.Database(fs.readFileSync(DB_PATH));
+    lastMtime = mtime;
+  }
+}
 
 // Simpan DB ke disk setelah setiap write
 // ponytail: sync write per-call; ganti ke WAL/interval jika throughput tinggi
 function saveDb() {
   fs.writeFileSync(DB_PATH, Buffer.from(db.export()));
+  lastMtime = fs.statSync(DB_PATH).mtimeMs;
 }
 
 // Wrapper: jalankan write query
 function dbRun(sql, params = []) {
+  syncFromDisk();
   db.run(sql, params);
   saveDb();
 }
 
 // Wrapper: ambil satu baris
 function dbGet(sql, params = []) {
+  syncFromDisk();
   const stmt = db.prepare(sql);
   stmt.bind(params);
   const result = stmt.step() ? stmt.getAsObject() : undefined;
@@ -34,6 +49,7 @@ function dbGet(sql, params = []) {
 
 // Wrapper: ambil semua baris
 function dbAll(sql, params = []) {
+  syncFromDisk();
   const stmt = db.prepare(sql);
   stmt.bind(params);
   const rows = [];
@@ -78,9 +94,10 @@ User: "makasih ya udah dibantuin"
 Lily: "sama-samaaa asik||jujur gampang bgt itu mah buat aku||kalau butuh apa-apa lagi bilang aja ya"`;
 
 async function initDb() {
-  const SQL = await initSqlJs();
+  SQL = await initSqlJs();
   const fileBuffer = fs.existsSync(DB_PATH) ? fs.readFileSync(DB_PATH) : null;
   db = fileBuffer ? new SQL.Database(fileBuffer) : new SQL.Database();
+  if (fileBuffer) lastMtime = fs.statSync(DB_PATH).mtimeMs;
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS personas (
@@ -114,6 +131,22 @@ async function initDb() {
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       persona_id TEXT,
       summary TEXT
+    );
+    CREATE TABLE IF NOT EXISTS voice_clips (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      persona_id TEXT,
+      category TEXT,
+      transcript TEXT,
+      file_path TEXT,
+      last_used INTEGER DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS photo_bank (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      persona_id TEXT,
+      category TEXT,
+      caption_hint TEXT,
+      file_path TEXT,
+      last_used INTEGER DEFAULT 0
     );
   `);
 
@@ -229,6 +262,45 @@ function rawRun(sql, params = []) {
   dbRun(sql, params);
 }
 
+function saveVoiceClip(personaId, category, transcript, filePath) {
+  dbRun(
+    'INSERT INTO voice_clips (persona_id, category, transcript, file_path, last_used) VALUES (?, ?, ?, ?, 0)',
+    [personaId, category, transcript, filePath]
+  );
+}
+
+function savePhoto(personaId, category, captionHint, filePath) {
+  dbRun(
+    'INSERT INTO photo_bank (persona_id, category, caption_hint, file_path, last_used) VALUES (?, ?, ?, ?, 0)',
+    [personaId, category, captionHint, filePath]
+  );
+}
+
+// Ambil 1 media paling jarang dipakai dari voice_clips / photo_bank (fallback ke kategori lain jika kategori persis kosong)
+function pickMedia(table, personaId, category) {
+  if (table !== 'voice_clips' && table !== 'photo_bank') throw new Error('Invalid media table');
+  let row = dbGet(
+    `SELECT * FROM ${table} WHERE persona_id = ? AND category = ? ORDER BY last_used ASC, RANDOM() LIMIT 1`,
+    [personaId, category]
+  );
+  if (!row) {
+    row = dbGet(
+      `SELECT * FROM ${table} WHERE persona_id = ? ORDER BY last_used ASC, RANDOM() LIMIT 1`,
+      [personaId]
+    );
+  }
+  if (!row) return null;
+  dbRun(`UPDATE ${table} SET last_used = ? WHERE id = ?`, [Date.now(), row.id]);
+  return row;
+}
+
+function getMediaStats(personaId) {
+  return {
+    vn: dbAll('SELECT category, COUNT(*) as count FROM voice_clips WHERE persona_id = ? GROUP BY category', [personaId]),
+    photos: dbAll('SELECT category, COUNT(*) as count FROM photo_bank WHERE persona_id = ? GROUP BY category', [personaId]),
+  };
+}
+
 module.exports = {
   initDb,
   getState, setState,
@@ -237,5 +309,6 @@ module.exports = {
   getPersonaLore, saveLore,
   countUserMessages,
   getAllPersonas, addPersona, deletePersona,
+  saveVoiceClip, savePhoto, pickMedia, getMediaStats,
   rawRun,
 };

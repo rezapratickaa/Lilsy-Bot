@@ -1,12 +1,14 @@
 'use strict';
 
+const fs = require('fs');
+const path = require('path');
 const OpenAI = require('openai');
 const cron = require('node-cron');
 const {
   getState, setState,
-  getActivePersona, getHistory, saveMessage,
+  getActivePersona, getHistory,
   getUserFacts, saveUserFact,
-  getPersonaLore,
+  getPersonaLore, pickMedia, getMediaStats,
 } = require('./database');
 
 const openai = new OpenAI({
@@ -40,10 +42,21 @@ function typingDelay(text) {
 function buildSystemPrompt(persona, chatId) {
   const facts = getUserFacts(chatId);
   const lore = getPersonaLore(persona.id);
+  const stats = getMediaStats(persona.id);
   let prompt = persona.prompt;
 
   if (lore.length) prompt += `\n\n# LORE TERBARU\n${lore.map((l, i) => `${i + 1}. ${l}`).join('\n')}`;
   if (facts.length) prompt += `\n\n# USER MEMORY\n${facts.map((f, i) => `${i + 1}. ${f}`).join('\n')}`;
+
+  const vnTags = stats.vn.map(r => `[SEND_VN:${r.category}]`).join(', ');
+  const photoTags = stats.photos.map(r => `[SEND_PHOTO:${r.category}]`).join(', ');
+  if (vnTags || photoTags) {
+    prompt += `\n\n# MEDIA TAGS (OPSIONAL)
+Jika user meminta VN / PAP foto, atau di momen pas (pagi, mau tidur, user pamit pergi), kamu BOLEH menyelipkan maksimal 1 tag yang tersedia di akhir balasan:${vnTags ? `\n- VN tersedia: ${vnTags}` : ''}${photoTags ? `\n- Foto tersedia: ${photoTags}` : ''}`;
+  } else {
+    prompt += `\n\n# ATURAN MEDIA\nSaat ini stok foto/PAP dan VN belum ada. JANGAN pernah bilang "nih udah aku kirim ya" atau berpura-pura sudah mengirim foto/VN; tolak manja secara natural (misal lagi belum sempat foto / lagi rame).`;
+  }
+
   prompt += `\n\n# CURRENT CONTEXT\nWaktu saat ini: ${getWIBTime()} WIB.`;
   return prompt;
 }
@@ -76,6 +89,46 @@ async function callAI(messages, { temperature = 0.9, presence_penalty = 0.4, max
 
 function splitBubbles(text) {
   return (text || '').split('||').map(s => s.trim()).filter(Boolean).slice(0, 4);
+}
+
+// Ekstrak tag [SEND_VN:cat] & [SEND_PHOTO:cat] dan bersihkan dari teks chat
+function extractMediaTags(text) {
+  const vnCategories = [];
+  const photoCategories = [];
+
+  const cleanText = (text || '')
+    .replace(/\[SEND_VN:([a-z_]+)\]/gi, (_, cat) => {
+      vnCategories.push(cat.toLowerCase());
+      return '';
+    })
+    .replace(/\[SEND_PHOTO:([a-z_]+)\]/gi, (_, cat) => {
+      photoCategories.push(cat.toLowerCase());
+      return '';
+    })
+    .replace(/(\|\|\s*)+$/g, '')
+    .trim();
+
+  return { cleanText, vnCategories, photoCategories };
+}
+
+// Ambil file fisik VN/Foto dari database untuk daftar kategori yang diminta
+function resolveMediaAttachments(personaId, vnCategories = [], photoCategories = []) {
+  const files = [];
+  for (const cat of vnCategories) {
+    const row = pickMedia('voice_clips', personaId, cat);
+    if (row) {
+      const abs = path.resolve(__dirname, row.file_path);
+      if (fs.existsSync(abs)) files.push({ type: 'voice', filePath: abs, category: cat });
+    }
+  }
+  for (const cat of photoCategories) {
+    const row = pickMedia('photo_bank', personaId, cat);
+    if (row) {
+      const abs = path.resolve(__dirname, row.file_path);
+      if (fs.existsSync(abs)) files.push({ type: 'photo', filePath: abs, category: cat });
+    }
+  }
+  return files;
 }
 
 // Panggil OpenRouter (riwayat sudah termasuk pesan user terbaru)
@@ -117,7 +170,7 @@ async function extractAndSaveFacts(chatId, lastMessages) {
 }
 
 // Kirim pesan proaktif (dipakai Telegram & Discord) dengan anti-spam guard
-async function runProactive(chatId, promptText, sendBubblesFn) {
+async function runProactive(chatId, promptText, sendBubblesFn, proactiveCategory = null) {
   const state = getState(chatId);
   if (state.unanswered_count >= 2) return;
 
@@ -129,7 +182,18 @@ async function runProactive(chatId, promptText, sendBubblesFn) {
       { role: 'user', content: `[INSTRUKSI RAHASIA: ${promptText}]` },
     ]);
 
-    await sendBubblesFn(text);
+    // Peluang 50% lampirkan VN atau Foto untuk jadwal pagi / tidur jika belum ada tag dari AI
+    const extraMedia = {};
+    const { vnCategories, photoCategories } = extractMediaTags(text);
+    if (proactiveCategory && !vnCategories.length && !photoCategories.length && Math.random() < 0.5) {
+      if (Math.random() < 0.5) {
+        extraMedia.vnCategories = [proactiveCategory];
+      } else {
+        extraMedia.photoCategories = [proactiveCategory === 'pagi' ? 'pagi' : 'pap'];
+      }
+    }
+
+    await sendBubblesFn(text, extraMedia);
     setState(chatId, { unanswered_count: state.unanswered_count + 1 });
   } catch (e) {
     console.error('Proactive error:', e.message);
@@ -141,13 +205,13 @@ function scheduleProactive(chatId, sendBubblesFn) {
   // Selamat pagi — 06:30 WIB + delay acak 0–60 menit
   cron.schedule('30 6 * * *', () => {
     const delayMs = Math.random() * 60 * 60 * 1000;
-    setTimeout(() => runProactive(chatId, 'Mulailah obrolan selamat pagi yang natural, cerita aktivitas pagi atau semangat hari ini sesuai karakter.', sendBubblesFn), delayMs);
+    setTimeout(() => runProactive(chatId, 'Mulailah obrolan selamat pagi yang natural, cerita aktivitas pagi atau semangat hari ini sesuai karakter.', sendBubblesFn, 'pagi'), delayMs);
   }, { timezone: 'Asia/Jakarta' });
 
   // Pengingat tidur — 22:00 WIB + delay acak 0–75 menit
   cron.schedule('0 22 * * *', () => {
     const delayMs = Math.random() * 75 * 60 * 1000;
-    setTimeout(() => runProactive(chatId, 'Ingatkan user untuk istirahat/tidur dengan cara yang natural dan perhatian sesuai karakter.', sendBubblesFn), delayMs);
+    setTimeout(() => runProactive(chatId, 'Ingatkan user untuk istirahat/tidur dengan cara yang natural dan perhatian sesuai karakter.', sendBubblesFn, 'tidur'), delayMs);
   }, { timezone: 'Asia/Jakarta' });
 
   // Topik random siang–sore: cek tiap jam 10:00–20:00
@@ -170,6 +234,9 @@ module.exports = {
   delay,
   typingDelay,
   splitBubbles,
+  extractMediaTags,
+  resolveMediaAttachments,
+  callAI,
   generateAIResponse,
   extractAndSaveFacts,
   scheduleProactive,

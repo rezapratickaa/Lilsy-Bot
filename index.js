@@ -1,7 +1,9 @@
 'use strict';
 
 require('dotenv').config();
-const { Bot, InlineKeyboard } = require('grammy');
+const fs = require('fs');
+const axios = require('axios');
+const { Bot, InlineKeyboard, InputFile } = require('grammy');
 
 const {
   initDb,
@@ -16,27 +18,53 @@ const {
   delay,
   typingDelay,
   splitBubbles,
+  extractMediaTags,
+  resolveMediaAttachments,
   generateAIResponse,
   extractAndSaveFacts,
   scheduleProactive,
 } = require('./ai');
 
-const { handleTikTok, handlePhotoToSticker, handleVideo } = require('./mediaHandler');
+const { handleTikTok, handlePhotoToSticker, handleVideo, cleanup, tmpPath } = require('./mediaHandler');
+const { extractFromUrl, processVideoToVoiceClips } = require('./voiceExtractor');
+const { handleAddPhoto, formatMediaStats } = require('./photoHandler');
 
 const OWNER_ID = parseInt(process.env.YOUR_TELEGRAM_ID, 10);
 const bot = new Bot(process.env.TELEGRAM_BOT_TOKEN);
 
-// Kirim balasan multi-bubble (maks 4) dengan typing simulation
-async function sendBubbles(text, chatId) {
-  const bubbles = splitBubbles(text);
-  if (!bubbles.length) return;
+// Kirim balasan multi-bubble (maks 4) + lampiran VN/Foto jika ada tag [SEND_VN:...] / [SEND_PHOTO:...]
+async function sendBubbles(text, chatId, extraMedia = {}) {
+  const { cleanText, vnCategories, photoCategories } = extractMediaTags(text);
   const persona = getActivePersona(chatId);
-  for (const bubble of bubbles) {
+
+  for (const bubble of splitBubbles(cleanText)) {
     await bot.api.sendChatAction(chatId, 'typing');
     await delay(typingDelay(bubble));
     await bot.api.sendMessage(chatId, bubble);
     saveMessage(chatId, persona.id, 'assistant', bubble);
   }
+
+  const allVn = [...vnCategories, ...(extraMedia.vnCategories || [])];
+  const allPhotos = [...photoCategories, ...(extraMedia.photoCategories || [])];
+  for (const item of resolveMediaAttachments(persona.id, allVn, allPhotos)) {
+    try {
+      if (item.type === 'voice') {
+        await bot.api.sendChatAction(chatId, 'record_voice');
+        await bot.api.sendVoice(chatId, new InputFile(item.filePath));
+      } else {
+        await bot.api.sendChatAction(chatId, 'upload_photo');
+        await bot.api.sendPhoto(chatId, new InputFile(item.filePath));
+      }
+    } catch (e) {
+      console.error('Send media error:', e.message);
+    }
+  }
+}
+
+function formatExtractReport(clips) {
+  if (!clips.length) return 'Tidak ada ucapan yang cocok dijadikan VN dari video ini.';
+  const lines = clips.map((c, i) => `${i + 1}. [${c.category}] (${c.start}s–${c.end}s): "${c.transcript}"`);
+  return `✅ Berhasil ekstrak ${clips.length} Voice Note:\n\n${lines.join('\n')}`;
 }
 
 // --- Middleware: guard owner ---
@@ -96,6 +124,29 @@ bot.callbackQuery(/^del_persona:(.+)$/, async ctx => {
   } catch (e) {
     await ctx.answerCallbackQuery({ text: e.message, show_alert: true });
   }
+});
+
+// Ekstrak VN otomatis dari link TikTok atau YouTube: /addvn <url>
+bot.command('addvn', async ctx => {
+  const chatId = ctx.chat.id;
+  const urlMatch = (ctx.match || '').trim().match(/https?:\/\/[^\s]+/);
+  if (!urlMatch) return ctx.reply('Kirim format: /addvn <link_tiktok_atau_youtube>\nAtau kirim video dengan caption /addvn');
+
+  const persona = getActivePersona(chatId);
+  await ctx.reply('⏳ Lagi download & ekstrak ucapan jadi VN...');
+  try {
+    const clips = await extractFromUrl(urlMatch[0], persona.id);
+    await ctx.reply(formatExtractReport(clips));
+  } catch (e) {
+    console.error('addvn error:', e.message);
+    await ctx.reply(`Gagal ekstrak VN: ${e.message}`);
+  }
+});
+
+// Cek stok VN dan Foto di database
+bot.command('listmedia', async ctx => {
+  const persona = getActivePersona(ctx.chat.id);
+  await ctx.reply(formatMediaStats(persona.id, persona.name));
 });
 
 // --- Handler pesan teks utama ---
@@ -174,9 +225,16 @@ bot.on('message:text', async ctx => {
   }
 });
 
-// --- Handler foto ---
+// --- Handler foto (/addfoto ke bank foto, atau foto biasa -> stiker) ---
 bot.on('message:photo', async ctx => {
   const chatId = ctx.chat.id;
+  setState(chatId, { last_user_msg_at: Math.floor(Date.now() / 1000), unanswered_count: 0 });
+
+  const caption = (ctx.message.caption || '').trim();
+  if (/^\/addfoto\b/i.test(caption)) {
+    const persona = getActivePersona(chatId);
+    return handleAddPhoto(ctx, persona.id);
+  }
 
   if (Math.random() < 0.25) {
     try {
@@ -185,14 +243,39 @@ bot.on('message:photo', async ctx => {
     } catch {}
   }
 
-  setState(chatId, { last_user_msg_at: Math.floor(Date.now() / 1000), unanswered_count: 0 });
   await handlePhotoToSticker(ctx);
 });
 
-// --- Handler video ---
+// --- Handler video (/addvn ekstrak VN, atau video biasa -> video note / stiker) ---
 bot.on('message:video', async ctx => {
   const chatId = ctx.chat.id;
   setState(chatId, { last_user_msg_at: Math.floor(Date.now() / 1000), unanswered_count: 0 });
+
+  const caption = (ctx.message.caption || '').trim();
+  if (/^\/addvn\b/i.test(caption)) {
+    const tmpIn = tmpPath('.mp4');
+    try {
+      await ctx.reply('⏳ Lagi ekstrak audio & potong VN dari video...');
+      const file = await ctx.api.getFile(ctx.message.video.file_id);
+      const fileUrl = `https://api.telegram.org/file/bot${process.env.TELEGRAM_BOT_TOKEN}/${file.file_path}`;
+      const videoRes = await axios({ url: fileUrl, responseType: 'stream', timeout: 30000 });
+      const writer = fs.createWriteStream(tmpIn);
+      await new Promise((resolve, reject) => {
+        videoRes.data.pipe(writer);
+        writer.on('finish', resolve);
+        writer.on('error', reject);
+      });
+      const persona = getActivePersona(chatId);
+      const clips = await processVideoToVoiceClips(tmpIn, persona.id);
+      return await ctx.reply(formatExtractReport(clips));
+    } catch (e) {
+      console.error('addvn video error:', e.message);
+      return await ctx.reply(`Gagal ekstrak VN dari video: ${e.message}`);
+    } finally {
+      cleanup(tmpIn);
+    }
+  }
+
   await handleVideo(ctx);
 });
 
@@ -210,7 +293,7 @@ bot.on('message:voice', async ctx => {
 });
 
 // --- Proactive Messaging ---
-scheduleProactive(OWNER_ID, text => sendBubbles(text, OWNER_ID));
+scheduleProactive(OWNER_ID, (text, extraMedia) => sendBubbles(text, OWNER_ID, extraMedia));
 
 bot.catch(err => {
   console.error('Bot error:', err.message);

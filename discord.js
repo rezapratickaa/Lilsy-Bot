@@ -25,12 +25,18 @@ const {
   delay,
   typingDelay,
   splitBubbles,
+  extractMediaTags,
+  resolveMediaAttachments,
   generateAIResponse,
   extractAndSaveFacts,
   scheduleProactive,
 } = require('./ai');
 
-const { downloadTikTok, cleanup } = require('./mediaHandler');
+const { downloadTikTok, cleanup, tmpPath } = require('./mediaHandler');
+const { extractFromUrl, processVideoToVoiceClips } = require('./voiceExtractor');
+const { savePhotoFromUrl, formatMediaStats } = require('./photoHandler');
+const axios = require('axios');
+const fs = require('fs');
 
 const DISCORD_TOKEN = (process.env.DISCORD_BOT_TOKEN || '').trim();
 const OWNER_ID = (process.env.YOUR_DISCORD_ID || '').trim();
@@ -48,16 +54,27 @@ const client = new Client({
   partials: [Partials.Channel],
 });
 
-// Kirim balasan multi-bubble (maks 4) dengan sendTyping + delay dinamis
-async function sendBubblesToChannel(channel, text) {
-  const bubbles = splitBubbles(text);
-  if (!bubbles.length) return;
+// Kirim balasan multi-bubble (maks 4) + lampiran VN (.ogg) / Foto (.jpg) via AttachmentBuilder
+async function sendBubblesToChannel(channel, text, extraMedia = {}) {
+  const { cleanText, vnCategories, photoCategories } = extractMediaTags(text);
   const persona = getActivePersona(DB_CHAT_ID);
-  for (const bubble of bubbles) {
+
+  for (const bubble of splitBubbles(cleanText)) {
     await channel.sendTyping();
     await delay(typingDelay(bubble));
     await channel.send(bubble);
     saveMessage(DB_CHAT_ID, persona.id, 'assistant', bubble);
+  }
+
+  const allVn = [...vnCategories, ...(extraMedia.vnCategories || [])];
+  const allPhotos = [...photoCategories, ...(extraMedia.photoCategories || [])];
+  for (const item of resolveMediaAttachments(persona.id, allVn, allPhotos)) {
+    try {
+      await channel.sendTyping();
+      await channel.send({ files: [new AttachmentBuilder(item.filePath)] });
+    } catch (e) {
+      console.error('Discord send media error:', e.message);
+    }
   }
 }
 
@@ -98,6 +115,45 @@ client.on(Events.MessageCreate, async message => {
   if (message.author.bot || message.author.id !== OWNER_ID) return;
 
   const text = (message.content || '').trim();
+
+  // Attachment handler: !addfoto / /addfoto (simpan foto ke bank) & !addvn / /addvn (ekstrak VN dari video)
+  if (message.attachments.size > 0) {
+    const att = message.attachments.first();
+    if (/^[!/]addfoto\b/i.test(text)) {
+      const persona = getActivePersona(DB_CHAT_ID);
+      try {
+        const msg = await savePhotoFromUrl(att.url, persona.id, text);
+        return await message.reply(msg);
+      } catch (e) {
+        console.error('Discord addfoto error:', e.message);
+        return await message.reply('aduh gagal nyimpen fotonya 😭 coba kirim ulang ya');
+      }
+    }
+    if (/^[!/]addvn\b/i.test(text)) {
+      const persona = getActivePersona(DB_CHAT_ID);
+      const tmpIn = tmpPath('.mp4');
+      await message.reply('⏳ Lagi ekstrak audio & potong VN dari video...');
+      try {
+        const res = await axios({ url: att.url, responseType: 'stream', timeout: 30000 });
+        const writer = fs.createWriteStream(tmpIn);
+        await new Promise((resolve, reject) => {
+          res.data.pipe(writer);
+          writer.on('finish', resolve);
+          writer.on('error', reject);
+        });
+        const clips = await processVideoToVoiceClips(tmpIn, persona.id);
+        if (!clips.length) return await message.reply('Tidak ada ucapan yang cocok dijadikan VN dari video ini.');
+        const lines = clips.map((c, i) => `${i + 1}. [${c.category}] (${c.start}s–${c.end}s): "${c.transcript}"`);
+        return await message.reply(`✅ Berhasil ekstrak ${clips.length} Voice Note:\n${lines.join('\n')}`);
+      } catch (e) {
+        console.error('Discord addvn video error:', e.message);
+        return await message.reply(`Gagal ekstrak VN: ${e.message}`);
+      } finally {
+        cleanup(tmpIn);
+      }
+    }
+  }
+
   if (!text) return;
 
   // Command !persona
@@ -125,6 +181,29 @@ client.on(Events.MessageCreate, async message => {
     const persona = getActivePersona(DB_CHAT_ID);
     rawRun('DELETE FROM messages WHERE chat_id = ? AND persona_id = ?', [DB_CHAT_ID, persona.id]);
     return message.reply('Riwayat obrolan udah dihapus~');
+  }
+
+  // Command !listmedia
+  if (text === '!listmedia') {
+    const persona = getActivePersona(DB_CHAT_ID);
+    return message.reply(formatMediaStats(persona.id, persona.name));
+  }
+
+  // Command !addvn <url_tiktok_atau_youtube>
+  if (/^!addvn\b/i.test(text)) {
+    const urlMatch = text.match(/https?:\/\/[^\s]+/);
+    if (!urlMatch) return message.reply('Format: `!addvn <link_tiktok_atau_youtube>`');
+    const persona = getActivePersona(DB_CHAT_ID);
+    await message.reply('⏳ Lagi download & ekstrak ucapan jadi VN...');
+    try {
+      const clips = await extractFromUrl(urlMatch[0], persona.id);
+      if (!clips.length) return message.reply('Tidak ada ucapan yang cocok dijadikan VN dari video ini.');
+      const lines = clips.map((c, i) => `${i + 1}. [${c.category}] (${c.start}s–${c.end}s): "${c.transcript}"`);
+      return message.reply(`✅ Berhasil ekstrak ${clips.length} Voice Note:\n${lines.join('\n')}`);
+    } catch (e) {
+      console.error('Discord addvn error:', e.message);
+      return message.reply(`Gagal ekstrak VN: ${e.message}`);
+    }
   }
 
   // Auto-reaction (25% chance)
@@ -181,10 +260,10 @@ client.once(Events.ClientReady, c => {
   console.log(`Lilsy Discord bot is running as ${c.user.tag} 🌸`);
 
   // Proactive DM scheduler langsung ke YOUR_DISCORD_ID
-  scheduleProactive(DB_CHAT_ID, async text => {
+  scheduleProactive(DB_CHAT_ID, async (text, extraMedia) => {
     const user = await client.users.fetch(OWNER_ID);
     const dm = await user.createDM();
-    await sendBubblesToChannel(dm, text);
+    await sendBubblesToChannel(dm, text, extraMedia);
   });
 });
 
